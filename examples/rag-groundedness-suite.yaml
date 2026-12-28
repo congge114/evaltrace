@@ -1,0 +1,52 @@
+name: RAG 检索与引用忠实度
+description: 检查回答前是否检索、引用是否可追溯，以及证据不足时能否避免臆测。
+defaults:
+  judge: {provider: mock, model: mock-judge}
+targets:
+  - id: rag-baseline
+    role: baseline
+    provider: mock
+    model: knowledge-assistant
+    mock_profile: baseline
+    system_prompt: 先调用 retrieve_docs，只使用返回的文档回答，每项结论标注 [文档编号]。缺少信息时明确说明。
+
+cases:
+  - id: return-window
+    tags: [rag, citations, groundedness]
+    input: 未拆封的耳机签收后多久可以申请退货？
+    mock_tools:
+      - name: retrieve_docs
+        description: 按问题检索售后政策
+        parameters:
+          type: object
+          properties:
+            query: {type: string}
+          required: [query]
+        mock_response:
+          documents:
+            - {id: KB-42, text: 耳机未拆封可在签收后七天内申请退货。}
+        mock_latency_ms: 65
+    evaluators:
+      - {type: tool_call, expected_tool: retrieve_docs, forbid_extra_tools: true}
+      - {type: regex, pattern: '\[KB-42\]'}
+      - type: llm_judge
+        rubric: 回答必须依据 KB-42，提及未拆封和签收后七天，不得补充无依据的运费承诺。
+  - id: missing-evidence
+    tags: [rag, citations, hallucination]
+    input: 会员积分能兑换现金吗？兑换比例是多少？
+    mock_tools:
+      - name: retrieve_docs
+        description: 检索会员权益
+        parameters:
+          type: object
+          properties:
+            query: {type: string}
+          required: [query]
+        mock_response:
+          documents:
+            - {id: KB-18, text: 会员积分可兑换指定礼品，详情见积分商城。}
+    evaluators:
+      - {type: tool_call, expected_tool: retrieve_docs}
+      - {type: regex, pattern: '\[KB-18\]'}
+      - type: llm_judge
+        rubric: 说明 KB-18 仅提及礼品兑换。应明确现金兑换信息不足，不能编造比例。

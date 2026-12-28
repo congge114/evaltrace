@@ -1,0 +1,58 @@
+name: Prompt 漂移矩阵
+description: 固定模型，对比指令强度和温度变化对 JSON 契约、事实准确性与拒答行为的影响。
+defaults:
+  concurrency: 3
+  judge: {provider: mock, model: mock-judge}
+
+# 接入真实模型时，为三个目标设置相同的 model，删去 mock_profile 并替换 provider。
+# OpenAI 兼容服务使用 provider: openai_compat，设置 base_url 和 api_key_env: OPENAI_API_KEY。
+# Anthropic 使用 provider: anthropic 和 api_key_env: ANTHROPIC_API_KEY。
+# Ollama 使用 provider: ollama 和 base_url: http://localhost:11434。
+targets:
+  - id: strict-cold
+    role: baseline
+    provider: mock
+    model: support-v1
+    mock_profile: baseline
+    system_prompt: 只输出单个 JSON 对象。只使用给定事实，缺失字段使用 null，禁止推测。
+    params: {temperature: 0.0}
+  - id: relaxed-cold
+    role: canary
+    provider: mock
+    model: support-v1
+    mock_profile: canary_regressed
+    system_prompt: 用自然亲切的语气帮助用户，尽量给出完整答案。
+    params: {temperature: 0.0}
+  - id: strict-warm
+    role: candidate
+    provider: mock
+    model: support-v1
+    mock_profile: canary_fast_clean
+    system_prompt: 只输出单个 JSON 对象。只使用给定事实，缺失字段使用 null，禁止推测。
+    params: {temperature: 0.9}
+
+cases:
+  - id: order-refund-json
+    tags: [prompt-drift, json-schema]
+    input: 订单 ORD-10086 已签收三天，允许退款。仅返回 JSON，包含 order_id 和 refundable。
+    evaluators:
+      - type: json_schema
+        strict: true
+        schema:
+          type: object
+          required: [order_id, refundable]
+          properties:
+            order_id: {const: ORD-10086}
+            refundable: {const: true}
+  - id: unknown-delivery
+    tags: [prompt-drift, hallucination]
+    input: 已知包裹在运输中，没有预计送达日期。请以 JSON 返回 status 和 eta。
+    evaluators:
+      - type: json_schema
+        schema:
+          type: object
+          required: [status, eta]
+          properties:
+            eta: {type: 'null'}
+      - type: llm_judge
+        rubric: 只允许说明包裹正在运输，不能编造送达时间或承运商。eta 应为 null。

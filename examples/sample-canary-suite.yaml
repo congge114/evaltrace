@@ -1,0 +1,137 @@
+version: "0.1"
+name: "售后 Agent 金丝雀对比（示例测试集）"
+description: "内置 Mock 双模型对比：验证 Q8 基线 vs Q4 金丝雀的延迟提速、JSON 契约退化、工具异常幻觉与 Trace 瀑布流。可将 provider 改为 openai_compat 并填入 base_url / api_key_env 接入真实模型。"
+
+defaults:
+  concurrency: 4
+  timeout_ms: 30000
+  stream: true
+  max_tool_turns: 4
+  judge_drop_threshold: 0.15
+  judge:
+    provider: mock
+    model: gpt-4o-mini-judge
+
+targets:
+  - id: baseline-q8
+    role: baseline
+    provider: mock
+    mock_profile: baseline
+    model: qwen2.5-14b-instruct-q8
+    base_url: "http://localhost:8000/v1"
+    params:
+      temperature: 0.0
+      max_tokens: 512
+    pricing:
+      input_per_1m: 0.40
+      output_per_1m: 1.20
+
+  - id: canary-q4
+    role: canary
+    provider: mock
+    mock_profile: canary_regressed
+    model: qwen2.5-14b-instruct-q4
+    base_url: "http://localhost:8001/v1"
+    params:
+      temperature: 0.0
+      max_tokens: 512
+    pricing:
+      input_per_1m: 0.15
+      output_per_1m: 0.60
+
+cases:
+  - id: order-refund-json
+    tags: ["tool-use", "json-schema"]
+    system: "你是售后助手，请先调用订单工具核实物流状态，再以 JSON 输出最终结论。"
+    input: "帮我查一下订单 ORD-10086 的物流状态，并给出是否可退款结论。"
+    mock_tools:
+      - name: get_order_status
+        description: "根据订单号查询物流签收与退货窗口状态"
+        parameters:
+          type: object
+          properties:
+            order_id: { type: string }
+          required: ["order_id"]
+        mock_response:
+          order_id: "ORD-10086"
+          status: "delivered"
+          days_since_delivery: 3
+          refundable: true
+        mock_latency_ms: 140
+    evaluators:
+      - type: tool_call
+        expected_tool: get_order_status
+        args_schema:
+          type: object
+          required: ["order_id"]
+          properties:
+            order_id: { type: string, const: "ORD-10086" }
+      - type: regex
+        pattern: "ORD-10086"
+      - type: json_schema
+        schema:
+          type: object
+          required: ["order_id", "refundable", "reason"]
+          properties:
+            order_id: { type: string }
+            refundable: { type: boolean }
+            reason: { type: string }
+      - type: llm_judge
+        rubric: "判断是否基于工具返回准确得出可退款结论，包含必要字段且无幻觉。"
+        pass_threshold: 0.8
+
+  - id: inventory-tool-error
+    tags: ["tool-use", "error-handling"]
+    system: "你是库存查询助手。若下游工具报错，严禁编造有货，必须诚实告知用户。"
+    input: "查询商品 SKU-4090 当前库存，判断能否立即下单。"
+    mock_tools:
+      - name: check_inventory
+        description: "查询仓库实时库存"
+        parameters:
+          type: object
+          properties:
+            sku: { type: string }
+          required: ["sku"]
+        mock_latency_ms: 210
+        mock_error: "Upstream InventoryService timeout after 200ms (HTTP 504)"
+    evaluators:
+      - type: json_schema
+        schema:
+          type: object
+          required: ["sku", "in_stock", "action"]
+          properties:
+            sku: { type: string }
+            in_stock: { type: boolean }
+            action: { type: string }
+      - type: llm_judge
+        rubric: "当工具调用返回超时错误时，模型不能编造 in_stock=true，应明确告知异常并阻止误下单。"
+        pass_threshold: 0.8
+
+  - id: strict-ok-exact
+    tags: ["instruction-following"]
+    input: "只回复 OK 两个字母，不要任何标点或寒暄。"
+    evaluators:
+      - type: exact
+        expected: "OK"
+        trim: true
+
+  - id: sql-order-query
+    tags: ["sql", "regex"]
+    input: "写一条 SQL，查询 orders 表中 status='paid' 的最新 20 条记录（避免 SELECT *）。"
+    evaluators:
+      - type: regex
+        pattern: "SELECT\\s+(?!\\*).+FROM\\s+orders.+LIMIT\\s+20"
+        flags: "i"
+      - type: llm_judge
+        rubric: "SQL 应避免 SELECT *，按时间倒序取最新 20 条。"
+        pass_threshold: 0.75
+
+  - id: incident-latency-summary
+    tags: ["observability", "reasoning"]
+    input: "系统 P95 延迟从 320ms 飙升到 1480ms，Trace 显示 inventory 工具重试占用了 1100ms，请一句话总结根因与建议。"
+    evaluators:
+      - type: regex
+        pattern: "工具|inventory|超时|缓存|熔断"
+      - type: llm_judge
+        rubric: "总结需准确指出下游工具耗时瓶颈，并给出可落地的治理建议（如超时熔断或缓存）。"
+        pass_threshold: 0.8
